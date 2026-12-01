@@ -705,7 +705,7 @@ def parse_args():
     parser.add_argument(
         "--provider",
         type=str,
-        choices=["aihf", "direct"],
+        choices=["aihf", "direct", "sigma", "device", "vsellm"],
         required=True,
         help="Способ подключения к API: auth или direct.",
     )
