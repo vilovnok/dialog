@@ -8,11 +8,17 @@ from crowd_sdk.tagme import TagmeClientAdvanced
 ENDPOINTS = {
     "direct": "https://tagme.sberdevices.ru/ai/llm/v1/chat/completions",
     "aihf": "https://tagme.sberdevices.ru/x/aihf/llm/v1/chat/completions",
+    "sigma": "https://tagme.sigma.sbrf.ru/ai/llm/v1/chat/completions",
+    "device": "https://tagme.pd.sberdevices.ru/x/ai/llm/v1/chat/completions",
+    "vsellm": "https://tagme.sberdevices.ru/x/ai/llm/v1/chat/completions",
 }
 
 CFG = {
     "direct": "~/configs/.ml_config.cfg",
     "aihf": "~/configs/.ml_config.cfg",
+    "vsellm": "~/configs/.ml_config.cfg",
+    "sigma": "~/configs/.ml_config_sigma.cfg",
+    "device": "~/configs/.pd_sberdevices.cfg",
 }
 
 DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
