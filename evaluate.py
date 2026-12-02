@@ -4,9 +4,11 @@ import json
 import logging
 import threading
 import time
+import uuid
+
+from datetime import datetime
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,35 +25,41 @@ from classifier.categories import (
     CORRECT_CATEGORY,
 )
 
-from classifier.prompts import get_prompt_metadata
 
-from config import (
-    INPUT_PATH,
-    OUTPUT_DIR,
-    INPUT_COLUMN,
-    GOLDEN_COLUMN,
-    FILENAME_COLUMN,
-    PROVIDER,
-    MODEL,
-    LOG_EVERY,
-    SAVE_EVERY,
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+INPUT_PATH = Path(
+    "/home/work/22850885@sigma.sbrf.ru/project/workplaces/data/tagme_balanced_small_dataset.csv"
 )
 
+INPUT_COLUMN = "INPUT:input"
+GOLDEN_COLUMN = "GOLDEN:agent"
 
-# --------------------------------------------------
-# GLOBAL SETTINGS
-# --------------------------------------------------
+RUNS_DIR = Path("data/runs")
+REGISTRY_PATH = RUNS_DIR / "runs_registry.csv"
+
+LOG_EVERY = 10
+
+MAX_RETRIES = 3
+RETRY_DELAYS = (2, 4)
 
 worker_local = threading.local()
 registry_lock = threading.Lock()
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
 
 logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------
-# LOGGING
+# RUN METADATA
 # --------------------------------------------------
-
 
 def get_timestamp() -> str:
     """Возвращает локальное время с часовым поясом."""
@@ -61,44 +69,10 @@ def get_timestamp() -> str:
     )
 
 
+def get_dataset_hash(path: Path) -> str:
+    """Вычисляет SHA-256 исходного датасета."""
 
-def setup_logging(log_path: Path) -> None:
-    """Настраивает вывод логов в консоль и файл."""
-
-    log_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
-        handlers=[
-            logging.FileHandler(
-                log_path,
-                encoding="utf-8",
-            ),
-            logging.StreamHandler(),
-        ],
-        force=True,
-    )
-
-
-# --------------------------------------------------
-# RUN METADATA
-# --------------------------------------------------
-
-def get_worker_runtime() -> tuple[DecisionTree, GigaChatClient]:
-    """
-    Создаёт отдельные объекты для каждого потока.
-
-    Один поток использует собственные:
-    - GigaChatClient;
-    - GigaChatDecisionModel;
-    - DecisionTree.
-
-    При повторных вызовах объекты переиспользуются.
-    """
+    sha256 = hashlib.sha256()
 
     with path.open("rb") as file:
         for chunk in iter(
@@ -201,12 +175,9 @@ def get_worker_decision_tree(
             client=llm_client,
         )
 
-        decision_tree = DecisionTree(
+        worker_local.decision_tree = DecisionTree(
             model=decision_model,
         )
-
-        worker_local.llm_client = llm_client
-        worker_local.decision_tree = decision_tree
 
         logger.info(
             "Создан%s DecisionTree для потока %s | "
@@ -217,10 +188,7 @@ def get_worker_decision_tree(
             model_name,
         )
 
-    return (
-        worker_local.decision_tree,
-        worker_local.llm_client,
-    )
+    return worker_local.decision_tree
 
 
 # --------------------------------------------------
@@ -343,13 +311,14 @@ def get_category_type(
 
 def evaluate_row(
     row: pd.Series,
+    decision_tree: DecisionTree,
     row_index: int,
     run_id: str,
 ) -> dict[str, Any]:
     """Обрабатывает одну строку датасета."""
 
     golden = row.get(GOLDEN_COLUMN)
-    filename = row.get(FILENAME_COLUMN)
+    filename = row.get("FILENAME")
 
     result = {
         "run_id": run_id,
@@ -396,25 +365,9 @@ def evaluate_row(
 
         # Общий статус
         "workflow_status": "failed",
-        "workflow_current_step": None,
-
-        "processing_time_sec": None,
-
-        "llm_requests": 0,
-        "llm_requests_successful": 0,
-        "llm_requests_failed": 0,
-        "llm_latency_sec": 0.0,
-
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "total_tokens": 0,
-
         "error": None,
         "attempts": 1,
     }
-
-    started_at = time.perf_counter()
-    stats_before = llm_client.get_stats()
 
     try:
         raw_data = json.loads(row[INPUT_COLUMN])
@@ -516,32 +469,6 @@ def evaluate_row(
             "Ошибка обработки строки %s",
             row_index,
         )
-
-    finally:
-        result["processing_time_sec"] = (
-            time.perf_counter() - started_at
-        )
-
-        stats_after = llm_client.get_stats()
-        stats_delta = get_stats_delta(
-            stats_before,
-            stats_after,
-        )
-
-        result.update({
-            "llm_requests": stats_delta["requests_total"],
-            "llm_requests_successful": (
-                stats_delta["requests_successful"]
-            ),
-            "llm_requests_failed": (
-                stats_delta["requests_failed"]
-            ),
-            "llm_latency_sec": stats_delta["latency_sec"],
-
-            "prompt_tokens": stats_delta["prompt_tokens"],
-            "completion_tokens": stats_delta["completion_tokens"],
-            "total_tokens": stats_delta["total_tokens"],
-        })
 
     return result
 
@@ -664,20 +591,13 @@ def evaluate_row_parallel(
 
 def calculate_metrics(
     results_df: pd.DataFrame,
-    workers: int,
-    total_time_sec: float,
-    prompt_metadata: dict,
 ) -> dict[str, Any]:
-    """Рассчитывает метрики инференса."""
+    """Рассчитывает основные метрики классификации."""
 
     total = len(results_df)
 
     successful = results_df[
         results_df["workflow_status"] == "completed"
-    ]
-
-    failed = results_df[
-        results_df["workflow_status"] == "failed"
     ]
 
     predicted = successful[
@@ -750,7 +670,7 @@ def calculate_metrics(
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Параллельный инференс классификатора."
+        description="Параллельная оценка диалогов через LLM."
     )
 
     parser.add_argument(
@@ -854,29 +774,20 @@ def main() -> None:
     dataset_hash = get_dataset_hash(INPUT_PATH)
 
     df = pd.read_csv(
-        args.input,
+        INPUT_PATH,
         encoding="utf-8-sig",
         dtype=str,
     )
 
-    required_columns = [
-        INPUT_COLUMN,
-        GOLDEN_COLUMN,
-    ]
-
-    missing_columns = [
-        column
-        for column in required_columns
-        if column not in df.columns
-    ]
-
-    if missing_columns:
+    if INPUT_COLUMN not in df.columns:
         raise ValueError(
-            f"Не найдены обязательные колонки: {missing_columns}"
+            f"Не найден столбец {INPUT_COLUMN}"
         )
 
-    if args.limit is not None:
-        df = df.head(args.limit)
+    if GOLDEN_COLUMN not in df.columns:
+        raise ValueError(
+            f"Не найден столбец {GOLDEN_COLUMN}"
+        )
 
     total_rows = len(df)
     workers = args.workers
