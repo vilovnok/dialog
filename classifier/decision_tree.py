@@ -67,7 +67,8 @@ class DecisionTree:
                 )
 
                 result.decisions.questions_consecutive = StepResult(
-                    status="skipped",
+                    status="completed",
+                    label="not_questions_consecutive",
                     reason=(
                         "Проверка категории «Вопросы подряд» "
                         "не выполнялась: сообщение определено как спам."
@@ -113,7 +114,8 @@ class DecisionTree:
                 result.label = FILE_CATEGORY
 
                 result.decisions.questions_consecutive = StepResult(
-                    status="skipped",
+                    status="completed",
+                    label="not_questions_consecutive",
                     reason=(
                         "Проверка категории «Вопросы подряд» "
                         "не выполнялась: обращение отнесено "
@@ -173,7 +175,8 @@ class DecisionTree:
                 return self._finish(result)
 
             result.decisions.questions_consecutive = StepResult(
-                status="skipped",
+                status="completed",
+                label="not_questions_consecutive",
                 reason=(
                     "Структурное условие не выполнено: "
                     "целевое сообщение не принадлежит CLIENT "

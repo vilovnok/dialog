@@ -7,9 +7,9 @@ def check_file(context: DialogContext) -> bool:
     Проверяет, относится ли обращение к категории «Файл».
 
     Условия:
-    1. Текст целевого сообщения клиента равен "-".
-    2. Непосредственно следующее сообщение принадлежит CLIENT
-       и его текст равен "-".
+    1. Текст целевого сообщения равен "-".
+    2. Среди последующих сообщений CLIENT до первого EMPLOYEE
+       встречается сообщение с текстом "-".
 
     Возвращает:
         True  — категория «Файл».
@@ -19,12 +19,12 @@ def check_file(context: DialogContext) -> bool:
     if context.target_message.text == "-":
         return True
 
-    if not context.history_after_target:
-        return False
+    for message in context.history_after_target:
 
-    next_message = context.history_after_target[0]
+        if message.source == "EMPLOYEE":
+            break
 
-    return (
-        next_message.source == "CLIENT"
-        and next_message.text == "-"
-    )
+        if message.source == "CLIENT" and message.text == "-":
+            return True
+
+    return False

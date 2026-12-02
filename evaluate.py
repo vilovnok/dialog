@@ -22,7 +22,7 @@ from classifier.context_builder import build_context
 from classifier.categories import (
     FILE_CATEGORY,
     QUESTIONS_CONSECUTIVE_CATEGORY,
-    CORRECT_CATEGORY,
+    CORRECT_CATEGORY, OTHER_CATEGORY
 )
 
 
@@ -589,10 +589,215 @@ def evaluate_row_parallel(
 # METRICS
 # --------------------------------------------------
 
+def calculate_classification_metrics(
+    results_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """
+    Рассчитывает метрики качества для каждой итоговой категории.
+    """
+
+    successful = results_df[
+        (results_df["workflow_status"] == "completed")
+        & results_df["golden"].notna()
+        & results_df["prediction"].notna()
+    ].copy()
+
+    if successful.empty:
+        return {
+            "total_comparable": 0,
+            "accuracy": None,
+            "macro_f1": None,
+            "weighted_f1": None,
+            "per_category": {},
+            "confusion_matrix": {},
+        }
+
+    golden = successful["golden"].astype(str).str.strip()
+    prediction = successful["prediction"].astype(str).str.strip()
+
+    labels = sorted(set(golden) | set(prediction))
+
+    total = len(successful)
+    per_category = {}
+
+    f1_values = []
+    weighted_f1_sum = 0
+
+    for label in labels:
+
+        actual_positive = golden == label
+        predicted_positive = prediction == label
+
+        tp = int(
+            (actual_positive & predicted_positive).sum()
+        )
+
+        fp = int(
+            (~actual_positive & predicted_positive).sum()
+        )
+
+        fn = int(
+            (actual_positive & ~predicted_positive).sum()
+        )
+
+        tn = total - tp - fp - fn
+
+        support = tp + fn
+        predicted_count = tp + fp
+
+        precision = (
+            tp / predicted_count
+            if predicted_count > 0
+            else 0.0
+        )
+
+        recall = (
+            tp / support
+            if support > 0
+            else 0.0
+        )
+
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall > 0
+            else 0.0
+        )
+
+        per_category[label] = {
+            "support": support,
+            "predicted": predicted_count,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "tn": tn,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+        }
+
+        # Для Macro и Weighted F1
+        if support > 0:
+            f1_values.append(f1)
+            weighted_f1_sum += f1 * support
+
+    accuracy = float(
+        (golden == prediction).mean()
+    )
+
+    macro_f1 = (
+        sum(f1_values) / len(f1_values)
+        if f1_values
+        else None
+    )
+
+    weighted_f1 = (
+        weighted_f1_sum / total
+        if total > 0
+        else None
+    )
+
+    # Матрица ошибок
+    confusion_matrix = {}
+
+    for actual_label in labels:
+
+        confusion_matrix[actual_label] = {}
+
+        for predicted_label in labels:
+
+            confusion_matrix[actual_label][predicted_label] = int(
+                (
+                    (golden == actual_label)
+                    & (prediction == predicted_label)
+                ).sum()
+            )
+
+    return {
+        "total_comparable": total,
+        "accuracy": accuracy,
+        "macro_f1": macro_f1,
+        "weighted_f1": weighted_f1,
+        "per_category": per_category,
+        "confusion_matrix": confusion_matrix,
+    }
+
+
+def calculate_workflow_metrics(
+    results_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """
+    Рассчитывает статистику выполнения отдельных блоков.
+    """
+
+    blocks = {
+        "spam": "spam_status",
+        "file": "file_status",
+        "questions_consecutive": "questions_consecutive_status",
+        "correct": "correct_status",
+        "category": "category_status",
+    }
+
+    metrics = {}
+
+    for block_name, column in blocks.items():
+
+        if column not in results_df.columns:
+            continue
+
+        statuses = results_df[column].value_counts(
+            dropna=False
+        ).to_dict()
+
+        metrics[block_name] = {
+            "completed": int(statuses.get("completed", 0)),
+            "skipped": int(statuses.get("skipped", 0)),
+            "failed": int(statuses.get("failed", 0)),
+            "not_started": int(results_df[column].isna().sum()),
+        }
+
+    # Фактическое количество запусков классификаторов
+    metrics["agent_classification"] = {
+        "completed": int(
+            (
+                (results_df["final_source"] == "category")
+                & results_df["category_label"].notna()
+                & (
+                    results_df["category_type"] == "agent"
+                )
+            ).sum()
+        )
+    }
+
+    metrics["special_classification"] = {
+        "completed": int(
+            (
+                (results_df["final_source"] == "category")
+                & results_df["category_label"].notna()
+                & (
+                    results_df["category_type"] == "special"
+                )
+            ).sum()
+        )
+    }
+
+    metrics["other_category"] = {
+        "completed": int(
+            (
+                results_df["prediction"] == OTHER_CATEGORY
+            ).sum()
+        )
+    }
+
+    return metrics
+
+
 def calculate_metrics(
     results_df: pd.DataFrame,
 ) -> dict[str, Any]:
-    """Рассчитывает основные метрики классификации."""
+    """
+    Рассчитывает общие метрики, метрики блоков
+    и метрики качества классификации.
+    """
 
     total = len(results_df)
 
@@ -630,6 +835,7 @@ def calculate_metrics(
         .to_dict()
     )
 
+
     return {
         "total_rows": total,
         "completed_rows": len(successful),
@@ -646,7 +852,6 @@ def calculate_metrics(
         "comparable_rows": len(comparable),
 
         "correct_predictions": correct_count,
-
         "incorrect_predictions": (
             len(comparable) - correct_count
         ),
@@ -661,8 +866,16 @@ def calculate_metrics(
 
         "final_source_distribution": final_source_counts,
         "prediction_distribution": prediction_counts,
-    }
 
+        # Новые метрики
+        "workflow_metrics": calculate_workflow_metrics(
+            results_df
+        ),
+
+        "classification_metrics": calculate_classification_metrics(
+            results_df
+        ),
+    }
 
 
 def create_comparison(
@@ -1201,7 +1414,7 @@ if __name__ == "__main__":
 
 # python evaluate.py \
 #     --model-name "DeepSeek-V4.1-Flash" \
-#     --provider auth \
+#     --provider sigma \
 #     --workers 20 \
 #     --temperature 0.2 \
 #     --top-p 0.9
