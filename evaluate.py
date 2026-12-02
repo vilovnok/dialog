@@ -664,6 +664,59 @@ def calculate_metrics(
     }
 
 
+
+def create_comparison(
+    results_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """Разделяет результаты на полные совпадения и несовпадения."""
+
+    matches = []
+    mismatches = []
+
+    for _, row in results_df.iterrows():
+        message_id = row.get("message_id")
+        golden = row.get("golden")
+        prediction = row.get("prediction")
+
+        # Пропускаем записи без необходимых данных.
+        if pd.isna(message_id) or pd.isna(golden) or pd.isna(prediction):
+            continue
+
+        message_id = str(message_id).strip()
+        golden = str(golden).strip()
+        prediction = str(prediction).strip()
+
+        if not message_id or not golden or not prediction:
+            continue
+
+        record = {
+            "message_id": message_id,
+            "golden": golden,
+            "prediction": prediction,
+        }
+
+        if golden == prediction:
+            matches.append(record)
+        else:
+            mismatches.append(record)
+
+    return {
+        "summary": {
+            "total_compared": len(matches) + len(mismatches),
+            "matches_count": len(matches),
+            "mismatches_count": len(mismatches),
+            "accuracy": (
+                len(matches) / (len(matches) + len(mismatches))
+                if matches or mismatches
+                else None
+            ),
+        },
+        "matches": matches,
+        "mismatches": mismatches,
+    }
+
+
+
 # --------------------------------------------------
 # ARGUMENTS
 # --------------------------------------------------
@@ -763,6 +816,7 @@ def main() -> None:
     output_path = run_dir / "results.csv"
     metrics_path = run_dir / "metrics.json"
     metadata_path = run_dir / "run.json"
+    comparison_path = run_dir / "comparison.json"
 
     # 2. Загружаем датасет.
 
@@ -819,6 +873,7 @@ def main() -> None:
 
         "results_path": str(output_path),
         "metrics_path": str(metrics_path),
+        "comparison_path": str(comparison_path),
     }
 
     save_run_metadata(
@@ -955,6 +1010,34 @@ def main() -> None:
             index=False,
             encoding="utf-8-sig",
         )
+        # 5.1. Формируем сравнение golden и prediction.
+
+        comparison = create_comparison(results_df)
+
+        comparison_path.write_text(
+            json.dumps(
+                comparison,
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        logger.info(
+            "Полных совпадений: %d",
+            comparison["summary"]["matches_count"],
+        )
+
+        logger.info(
+            "Несовпадений: %d",
+            comparison["summary"]["mismatches_count"],
+        )
+
+        logger.info(
+            "Сравнение сохранено: %s",
+            comparison_path,
+        )
+
 
         # 6. Рассчитываем метрики.
 
@@ -977,6 +1060,12 @@ def main() -> None:
             "workers": workers,
             "started_at": started_at,
             "dataset_hash": dataset_hash,
+        })
+
+        metrics.update({
+            "matches_count": comparison["summary"]["matches_count"],
+            "mismatches_count": comparison["summary"]["mismatches_count"],
+            "comparison_accuracy": comparison["summary"]["accuracy"],
         })
 
         # 7. Сохраняем метрики.
@@ -1048,6 +1137,24 @@ def main() -> None:
         logger.info("Метаданные: %s", metadata_path)
         logger.info("Реестр: %s", REGISTRY_PATH)
         logger.info("=" * 60)
+        
+        logger.info(
+            "Полных совпадений: %s",
+            comparison["summary"]["matches_count"],
+        )
+
+        logger.info(
+            "Несовпадений: %s",
+            comparison["summary"]["mismatches_count"],
+        )
+
+        logger.info(
+            "Comparison accuracy: %s",
+            comparison["summary"]["accuracy"],
+        )
+
+        logger.info("Сравнение: %s", comparison_path)
+
 
     except Exception as exc:
 
