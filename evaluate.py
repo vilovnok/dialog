@@ -31,7 +31,7 @@ from classifier.categories import (
 # --------------------------------------------------
 
 INPUT_PATH = Path(
-    "/home/work/22850885@sigma.sbrf.ru/project/workplaces/data/tagme_balanced_small_dataset.csv"
+    "./data/new_tagme_balanced_small_dataset.csv"
 )
 
 INPUT_COLUMN = "INPUT:input"
