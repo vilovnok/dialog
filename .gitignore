@@ -1,1 +1,49 @@
-data/*csv
+# Working zone — local only, do not commit
+.context/
+logs/
+# data/*.csv
+trash/*
+
+data/evaluation_results_correct.csv                
+data/ground_truth_dataset.csv                
+data/task_bank.csv
+data/evaluation_results.csv                  
+data/tagme_balanced_small_dataset.csv
+
+data/*.ipynb
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Ngrok
+ngrok.yml
+*.log

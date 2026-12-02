@@ -1,5 +1,5 @@
-
 import argparse
+import hashlib
 import json
 import logging
 import threading
@@ -17,6 +17,11 @@ from classifier.decision_model import GigaChatDecisionModel
 from classifier.decision_tree import DecisionTree
 from classifier.schemas import InputData
 from classifier.context_builder import build_context
+from classifier.categories import (
+    FILE_CATEGORY,
+    QUESTIONS_CONSECUTIVE_CATEGORY,
+    CORRECT_CATEGORY,
+)
 
 from classifier.prompts import get_prompt_metadata
 
@@ -38,6 +43,7 @@ from config import (
 # --------------------------------------------------
 
 worker_local = threading.local()
+registry_lock = threading.Lock()
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +75,7 @@ def setup_logging(log_path: Path) -> None:
 
 
 # --------------------------------------------------
-# WORKER INITIALIZATION
+# RUN METADATA
 # --------------------------------------------------
 
 def get_worker_runtime() -> tuple[DecisionTree, GigaChatClient]:
@@ -84,9 +90,102 @@ def get_worker_runtime() -> tuple[DecisionTree, GigaChatClient]:
     При повторных вызовах объекты переиспользуются.
     """
 
-    if not hasattr(worker_local, "decision_tree"):
+    with path.open("rb") as file:
+        for chunk in iter(
+            lambda: file.read(1024 * 1024),
+            b"",
+        ):
+            sha256.update(chunk)
 
-        llm_client = GigaChatClient()
+    return sha256.hexdigest()
+
+
+def save_registry_entry(
+    entry: dict[str, Any],
+) -> None:
+    """Добавляет или обновляет запись в реестре запусков."""
+
+    with registry_lock:
+
+        REGISTRY_PATH.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        if REGISTRY_PATH.exists():
+            registry = pd.read_csv(
+                REGISTRY_PATH,
+                encoding="utf-8-sig",
+            )
+        else:
+            registry = pd.DataFrame()
+
+        if (
+            not registry.empty
+            and "run_id" in registry.columns
+        ):
+            registry = registry[
+                registry["run_id"] != entry["run_id"]
+            ]
+
+        registry = pd.concat(
+            [
+                registry,
+                pd.DataFrame([entry]),
+            ],
+            ignore_index=True,
+        )
+
+        registry.to_csv(
+            REGISTRY_PATH,
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+
+def save_run_metadata(
+    metadata: dict[str, Any],
+    metadata_path: Path,
+) -> None:
+    """Сохраняет метаданные конкретного запуска."""
+
+    metadata_path.write_text(
+        json.dumps(
+            metadata,
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+
+
+# --------------------------------------------------
+# WORKER INITIALIZATION
+# --------------------------------------------------
+
+def get_worker_decision_tree(
+    provider: str,
+    model_name: str,
+    temperature: float | None,
+    top_p: float | None,
+    force_new: bool = False,
+) -> DecisionTree:
+
+    if (
+        force_new
+        or not hasattr(worker_local, "decision_tree")
+    ):
+        llm_client = GigaChatClient(
+            provider=provider,
+            model=model_name,
+            temperature=(
+                temperature if temperature is not None else 0.1
+            ),
+            top_p=(
+                top_p if top_p is not None else 1.0
+            ),
+        )
 
         decision_model = GigaChatDecisionModel(
             client=llm_client,
@@ -100,8 +199,12 @@ def get_worker_runtime() -> tuple[DecisionTree, GigaChatClient]:
         worker_local.decision_tree = decision_tree
 
         logger.info(
-            "Создан DecisionTree для потока %s",
+            "Создан%s DecisionTree для потока %s | "
+            "provider=%s | model=%s",
+            " заново" if force_new else "",
             threading.current_thread().name,
+            provider,
+            model_name,
         )
 
     return (
@@ -120,7 +223,9 @@ def get_target_message_id(
     """Извлекает ID целевого сообщения."""
 
     for message in data.get("answer", []):
-        if str(message.get("Ключ для разметки")) == "1":
+        if str(
+            message.get("Ключ для разметки")
+        ) == "1":
             return message.get("ID запроса")
 
     return None
@@ -130,7 +235,7 @@ def process_dialog(
     raw_data: dict[str, Any],
     decision_tree: DecisionTree,
 ) -> dict[str, Any]:
-    """Обрабатывает один диалог через DecisionTree."""
+    """Обрабатывает диалог через DecisionTree."""
 
     input_data = InputData.model_validate(raw_data)
 
@@ -146,31 +251,80 @@ def process_dialog(
 
 
 # --------------------------------------------------
-# HELPERS
+# DECISION ANALYSIS
 # --------------------------------------------------
 
-def get_decision_value(
+def get_step(
     decisions: dict[str, Any],
-    decision_name: str,
-    field: str,
-) -> Any:
-    """Безопасно извлекает поле из отдельного решения."""
-
-    decision = decisions.get(decision_name) or {}
-
-    return decision.get(field)
-
-
-def get_stats_delta(
-    before: dict[str, Any],
-    after: dict[str, Any],
+    step_name: str,
 ) -> dict[str, Any]:
-    """Вычисляет разницу между двумя снимками статистики."""
+    """Безопасно возвращает результат отдельного этапа."""
 
-    return {
-        key: after.get(key, 0) - before.get(key, 0)
-        for key in after
-    }
+    return decisions.get(step_name) or {}
+
+
+def get_final_source(
+    workflow_result: dict[str, Any],
+) -> str:
+    """Определяет этап, сформировавший итоговую категорию."""
+
+    decisions = workflow_result.get("decisions", {})
+    final_label = workflow_result.get("label")
+
+    if workflow_result.get("spam"):
+        return "spam"
+
+    file_step = get_step(decisions, "file")
+
+    if (
+        file_step.get("status") == "completed"
+        and final_label == FILE_CATEGORY
+    ):
+        return "file"
+
+    questions_step = get_step(
+        decisions,
+        "questions_consecutive",
+    )
+
+    if (
+        questions_step.get("status") == "completed"
+        and final_label == QUESTIONS_CONSECUTIVE_CATEGORY
+    ):
+        return "questions_consecutive"
+
+    correct_step = get_step(decisions, "correct")
+
+    if (
+        correct_step.get("status") == "completed"
+        and final_label == CORRECT_CATEGORY
+    ):
+        return "correct"
+
+    return "category"
+
+
+def get_final_reason(
+    workflow_result: dict[str, Any],
+    final_source: str,
+) -> str | None:
+    """Возвращает причину выбора итоговой категории."""
+
+    decisions = workflow_result.get("decisions", {})
+    step = get_step(decisions, final_source)
+
+    return step.get("reason")
+
+
+def get_category_type(
+    workflow_result: dict[str, Any],
+) -> str | None:
+    """Извлекает тип результата классификации категории."""
+
+    decisions = workflow_result.get("decisions", {})
+    category_step = get_step(decisions, "category")
+
+    return category_step.get("category_type")
 
 
 # --------------------------------------------------
@@ -180,8 +334,7 @@ def get_stats_delta(
 def evaluate_row(
     row: pd.Series,
     row_index: int,
-    decision_tree: DecisionTree,
-    llm_client: GigaChatClient,
+    run_id: str,
 ) -> dict[str, Any]:
     """Обрабатывает одну строку датасета."""
 
@@ -189,32 +342,49 @@ def evaluate_row(
     filename = row.get(FILENAME_COLUMN)
 
     result = {
+        "run_id": run_id,
+        "record_id": f"{run_id}:{row_index}:no-message-id",
         "row_index": row_index,
         "message_id": None,
         "filename": filename,
 
+        # Эталон и итоговый прогноз
         "golden": golden,
         "prediction": None,
         "is_correct": None,
 
-        "session_id": None,
-        "spam": None,
+        # Источник итогового решения
+        "final_source": None,
+        "final_reason": None,
 
+        # Spam
+        "spam": None,
+        "spam_status": None,
         "spam_label": None,
         "spam_reason": None,
 
+        # File
+        "file_status": None,
         "file_label": None,
         "file_reason": None,
 
+        # Questions consecutive
+        "questions_consecutive_status": None,
         "questions_consecutive_label": None,
         "questions_consecutive_reason": None,
 
+        # Correct
+        "correct_status": None,
         "correct_label": None,
         "correct_reason": None,
 
+        # Category
+        "category_status": None,
+        "category_type": None,
         "category_label": None,
         "category_reason": None,
 
+        # Общий статус
         "workflow_status": "failed",
         "workflow_current_step": None,
 
@@ -230,6 +400,7 @@ def evaluate_row(
         "total_tokens": 0,
 
         "error": None,
+        "attempts": 1,
     }
 
     started_at = time.perf_counter()
@@ -242,60 +413,80 @@ def evaluate_row(
             raw_data
         )
 
+        result["record_id"] = (
+            f"{run_id}:{row_index}:"
+            f"{result['message_id'] or 'no-message-id'}"
+        )
+
         workflow_result = process_dialog(
             raw_data=raw_data,
             decision_tree=decision_tree,
         )
 
-        decisions = workflow_result.get("decisions") or {}
-        workflow = workflow_result.get("workflow") or {}
+        decisions = workflow_result.get("decisions", {})
+
+        spam_step = get_step(decisions, "spam")
+        file_step = get_step(decisions, "file")
+
+        questions_step = get_step(
+            decisions,
+            "questions_consecutive",
+        )
+
+        correct_step = get_step(decisions, "correct")
+        category_step = get_step(decisions, "category")
+
+        final_source = get_final_source(workflow_result)
 
         result.update({
+
+            # Итоговый результат
             "prediction": workflow_result.get("label"),
-            "session_id": workflow_result.get("session_id"),
             "spam": workflow_result.get("spam"),
 
-            "spam_label": get_decision_value(
-                decisions, "spam", "label"
-            ),
-            "spam_reason": get_decision_value(
-                decisions, "spam", "reason"
-            ),
-
-            "file_label": get_decision_value(
-                decisions, "file", "label"
-            ),
-            "file_reason": get_decision_value(
-                decisions, "file", "reason"
+            "final_source": final_source,
+            "final_reason": get_final_reason(
+                workflow_result,
+                final_source,
             ),
 
-            "questions_consecutive_label": get_decision_value(
-                decisions, "questions_consecutive", "label"
+            # Spam
+            "spam_status": spam_step.get("status"),
+            "spam_label": spam_step.get("label"),
+            "spam_reason": spam_step.get("reason"),
+
+            # File
+            "file_status": file_step.get("status"),
+            "file_label": file_step.get("label"),
+            "file_reason": file_step.get("reason"),
+
+            # Questions consecutive
+            "questions_consecutive_status": (
+                questions_step.get("status")
             ),
-            "questions_consecutive_reason": get_decision_value(
-                decisions, "questions_consecutive", "reason"
+            "questions_consecutive_label": (
+                questions_step.get("label")
+            ),
+            "questions_consecutive_reason": (
+                questions_step.get("reason")
             ),
 
-            "correct_label": get_decision_value(
-                decisions, "correct", "label"
-            ),
-            "correct_reason": get_decision_value(
-                decisions, "correct", "reason"
-            ),
+            # Correct
+            "correct_status": correct_step.get("status"),
+            "correct_label": correct_step.get("label"),
+            "correct_reason": correct_step.get("reason"),
 
-            "category_label": get_decision_value(
-                decisions, "category", "label"
+            # Category
+            "category_status": category_step.get("status"),
+            "category_type": get_category_type(
+                workflow_result
             ),
-            "category_reason": get_decision_value(
-                decisions, "category", "reason"
-            ),
+            "category_label": category_step.get("label"),
+            "category_reason": category_step.get("reason"),
 
-            "workflow_status": workflow.get(
-                "status",
-                "unknown",
-            ),
-            "workflow_current_step": workflow.get(
-                "current_step"
+            # Workflow
+            "workflow_status": (
+                workflow_result.get("workflow", {}).get("status")
             ),
         })
 
@@ -348,17 +539,113 @@ def evaluate_row(
 def evaluate_row_parallel(
     row: pd.Series,
     row_index: int,
+    run_id: str,
+    provider: str,
+    model_name: str,
+    temperature: float | None,
+    top_p: float | None,
 ) -> dict[str, Any]:
-    """Обрабатывает строку в текущем потоке."""
+    """Обрабатывает строку с повторными попытками."""
 
-    decision_tree, llm_client = get_worker_runtime()
+    last_result: dict[str, Any] | None = None
 
-    return evaluate_row(
-        row=row,
-        row_index=row_index,
-        decision_tree=decision_tree,
-        llm_client=llm_client,
+    for attempt in range(1, MAX_RETRIES + 1):
+
+        try:
+            decision_tree = get_worker_decision_tree(
+                provider=provider,
+                model_name=model_name,
+                temperature=temperature,
+                top_p=top_p,
+                force_new=(attempt > 1),
+            )
+
+            row_result = evaluate_row(
+                row=row,
+                decision_tree=decision_tree,
+                row_index=row_index,
+                run_id=run_id,
+            )
+
+            row_result["attempts"] = attempt
+            last_result = row_result
+
+            if (
+                row_result.get("error") is None
+                and row_result.get("workflow_status") == "completed"
+            ):
+                if attempt > 1:
+                    logger.info(
+                        "Строка %s успешно обработана "
+                        "с попытки %s/%s",
+                        row_index,
+                        attempt,
+                        MAX_RETRIES,
+                    )
+
+                return row_result
+
+            error_message = (
+                row_result.get("error")
+                or (
+                    "workflow_status="
+                    f"{row_result.get('workflow_status')}"
+                )
+            )
+
+        except Exception as exc:
+            error_message = str(exc)
+
+            logger.exception(
+                "Ошибка запуска обработки строки %s, "
+                "попытка %s/%s",
+                row_index,
+                attempt,
+                MAX_RETRIES,
+            )
+
+            last_result = {
+                "run_id": run_id,
+                "record_id": (
+                    f"{run_id}:{row_index}:no-message-id"
+                ),
+                "row_index": row_index,
+                "workflow_status": "failed",
+                "error": error_message,
+                "attempts": attempt,
+            }
+
+        if attempt < MAX_RETRIES:
+            delay = RETRY_DELAYS[attempt - 1]
+
+            logger.warning(
+                "Строка %s завершилась ошибкой "
+                "(попытка %s/%s): %s. Повтор через %s сек.",
+                row_index,
+                attempt,
+                MAX_RETRIES,
+                error_message,
+                delay,
+            )
+
+            time.sleep(delay)
+
+    logger.error(
+        "Строка %s не обработана после %s попыток. "
+        "Последняя ошибка: %s",
+        row_index,
+        MAX_RETRIES,
+        (last_result or {}).get("error"),
     )
+
+    return last_result or {
+        "run_id": run_id,
+        "record_id": f"{run_id}:{row_index}:no-message-id",
+        "row_index": row_index,
+        "workflow_status": "failed",
+        "error": "Не удалось получить результат обработки",
+        "attempts": MAX_RETRIES,
+    }
 
 
 # --------------------------------------------------
@@ -401,90 +688,49 @@ def calculate_metrics(
         else None
     )
 
-    def sum_column(column: str) -> int:
-        return int(
-            pd.to_numeric(
-                results_df[column],
-                errors="coerce",
-            ).fillna(0).sum()
-        )
+    final_source_counts = (
+        results_df["final_source"]
+        .value_counts(dropna=False)
+        .to_dict()
+    )
 
-    processing_times = pd.to_numeric(
-        results_df["processing_time_sec"],
-        errors="coerce",
-    ).dropna()
-
-    llm_latency = pd.to_numeric(
-        results_df["llm_latency_sec"],
-        errors="coerce",
-    ).dropna()
+    prediction_counts = (
+        results_df["prediction"]
+        .value_counts(dropna=False)
+        .to_dict()
+    )
 
     return {
-        "run": {
-            "timestamp": datetime.now().isoformat(),
-            "provider": PROVIDER,
-            "model": MODEL,
-            "workers": workers,
-            "total_time_sec": round(total_time_sec, 3),
-        },
+        "total_rows": total,
+        "completed_rows": len(successful),
 
-        "dataset": {
-            "total_rows": total,
-            "completed_rows": len(successful),
-            "failed_rows": len(failed),
-        },
+        "failed_rows": int(
+            (results_df["workflow_status"] == "failed").sum()
+        ),
 
-        "classification": {
-            "predicted_rows": len(predicted),
-            "comparable_rows": len(comparable),
-            "correct_predictions": correct_count,
-            "incorrect_predictions": (
-                len(comparable) - correct_count
-            ),
-            "accuracy": accuracy,
-            "coverage": (
-                len(predicted) / total
-                if total > 0
-                else None
-            ),
-            "spam_rows": int(
-                results_df["spam"].fillna(False).astype(bool).sum()
-            ),
-        },
+        "spam_rows": int(
+            results_df["spam"].fillna(False).sum()
+        ),
 
-        "performance": {
-            "mean_processing_time_sec": (
-                round(float(processing_times.mean()), 3)
-                if len(processing_times) > 0
-                else None
-            ),
-            "mean_llm_latency_sec": (
-                round(float(llm_latency.mean()), 3)
-                if len(llm_latency) > 0
-                else None
-            ),
-            "rows_per_second": (
-                round(total / total_time_sec, 3)
-                if total_time_sec > 0
-                else None
-            ),
-        },
+        "predicted_rows": len(predicted),
+        "comparable_rows": len(comparable),
 
-        "llm": {
-            "requests_total": sum_column("llm_requests"),
-            "requests_successful": sum_column(
-                "llm_requests_successful"
-            ),
-            "requests_failed": sum_column(
-                "llm_requests_failed"
-            ),
-            "prompt_tokens": sum_column("prompt_tokens"),
-            "completion_tokens": sum_column(
-                "completion_tokens"
-            ),
-            "total_tokens": sum_column("total_tokens"),
-        },
-        "prompts": prompt_metadata,
+        "correct_predictions": correct_count,
+
+        "incorrect_predictions": (
+            len(comparable) - correct_count
+        ),
+
+        "accuracy": accuracy,
+
+        "coverage": (
+            len(predicted) / total
+            if total > 0
+            else None
+        ),
+
+        "final_source_distribution": final_source_counts,
+        "prediction_distribution": prediction_counts,
     }
 
 
@@ -506,24 +752,32 @@ def parse_args():
     )
 
     parser.add_argument(
-        "--input",
-        type=Path,
-        default=INPUT_PATH,
-        help="Путь к входному CSV.",
+        "--model-name",
+        type=str,
+        required=True,
+        help="Название используемой модели.",
     )
 
     parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=OUTPUT_DIR,
-        help="Директория для результатов.",
-    )
-
-    parser.add_argument(
-        "--limit",
-        type=int,
+        "--temperature",
+        type=float,
         default=None,
-        help="Ограничение количества строк для тестового запуска.",
+        help="Temperature для фиксации в метаданных.",
+    )
+
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Top-p для фиксации в метаданных.",
+    )
+
+    parser.add_argument(
+        "--provider",
+        type=str,
+        choices=["aihf", "direct", "sigma", "device", "vsellm"],
+        required=True,
+        help="Способ подключения к API: auth или direct.",
     )
 
     args = parser.parse_args()
@@ -531,8 +785,21 @@ def parse_args():
     if args.workers < 1:
         parser.error("--workers должен быть не меньше 1.")
 
-    if args.limit is not None and args.limit < 1:
-        parser.error("--limit должен быть не меньше 1.")
+    if (
+        args.temperature is not None
+        and not 0 <= args.temperature <= 2
+    ):
+        parser.error(
+            "--temperature должен быть в диапазоне от 0 до 2."
+        )
+
+    if (
+        args.top_p is not None
+        and not 0 <= args.top_p <= 1
+    ):
+        parser.error(
+            "--top-p должен быть в диапазоне от 0 до 1."
+        )
 
     return args
 
@@ -545,49 +812,36 @@ def main() -> None:
 
     args = parse_args()
 
-    run_id = datetime.now().strftime(
-        "%Y%m%d_%H%M%S"
+    # 1. Создаём идентификатор запуска.
+
+    started_at = get_timestamp()
+    start_time = time.monotonic()
+
+    run_id = (
+        datetime.now().strftime("%Y%m%d_%H%M%S")
+        + "_"
+        + uuid.uuid4().hex[:8]
     )
 
-    output_dir = args.output_dir
+    run_dir = RUNS_DIR / run_id
 
-    results_dir = output_dir / "results"
-    metrics_dir = output_dir / "metrics"
-    logs_dir = output_dir / "logs"
+    run_dir.mkdir(
+        parents=True,
+        exist_ok=False,
+    )
 
-    for directory in (
-        results_dir,
-        metrics_dir,
-        logs_dir,
-    ):
-        directory.mkdir(
-            parents=True,
-            exist_ok=True,
+    output_path = run_dir / "results.csv"
+    metrics_path = run_dir / "metrics.json"
+    metadata_path = run_dir / "run.json"
+
+    # 2. Загружаем датасет.
+
+    if not INPUT_PATH.exists():
+        raise FileNotFoundError(
+            f"Датасет не найден: {INPUT_PATH}"
         )
 
-    results_path = (
-        results_dir / f"evaluation_{run_id}.csv"
-    )
-
-    metrics_path = (
-        metrics_dir / f"metrics_{run_id}.json"
-    )
-
-    log_path = (
-        logs_dir / f"evaluation_{run_id}.log"
-    )
-
-    setup_logging(log_path)
-
-    workers = args.workers
-
-    logger.info("Начало инференса.")
-    logger.info("Provider: %s", PROVIDER)
-    logger.info("Model: %s", MODEL)
-    logger.info("Workers: %s", workers)
-    logger.info("Input: %s", args.input)
-
-    # 1. Загружаем датасет.
+    dataset_hash = get_dataset_hash(INPUT_PATH)
 
     df = pd.read_csv(
         args.input,
@@ -615,164 +869,306 @@ def main() -> None:
         df = df.head(args.limit)
 
     total_rows = len(df)
+    workers = args.workers
 
-    if total_rows == 0:
-        raise ValueError("В датасете нет строк для обработки.")
+    # 3. Формируем метаданные запуска.
 
-    logger.info("Загружено строк: %s", total_rows)
+    run_metadata = {
+        "run_id": run_id,
+        "status": "running",
 
-    # 2. Подготавливаем результаты.
+        "started_at": started_at,
+        "finished_at": None,
+        "duration_seconds": None,
+
+        "model_name": args.model_name,
+        "provider": args.provider,
+        "workers": workers,
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+
+        "dataset_path": str(INPUT_PATH.resolve()),
+        "dataset_hash": dataset_hash,
+        "total_rows": total_rows,
+
+        "accuracy": None,
+        "coverage": None,
+        "completed_rows": 0,
+        "failed_rows": 0,
+
+        "results_path": str(output_path),
+        "metrics_path": str(metrics_path),
+    }
+
+    save_run_metadata(
+        run_metadata,
+        metadata_path,
+    )
+
+    # Регистрируем запуск до начала обработки.
+
+    registry_entry = run_metadata.copy()
+
+    save_registry_entry(registry_entry)
+
+    logger.info("=" * 60)
+    logger.info("Запуск эксперимента: %s", run_id)
+    logger.info("Модель: %s", args.model_name)
+    logger.info("Workers: %s", workers)
+    logger.info("Provider: %s", args.provider)
+    logger.info("Temperature: %s", args.temperature)
+    logger.info("Top-p: %s", args.top_p)
+    logger.info("Датасет: %s", INPUT_PATH)
+    logger.info("SHA-256: %s", dataset_hash)
+    logger.info("Количество строк: %s", total_rows)
+    logger.info("=" * 60)
 
     results = [None] * total_rows
 
-    started_at = time.perf_counter()
+    try:
+        # 4. Параллельная обработка.
 
-    prompt_metadata = get_prompt_metadata()
+        with ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="llm-worker",
+        ) as executor:
 
-    logger.info(
-        "Используемые промпты: %s",
-        json.dumps(
-            prompt_metadata,
-            ensure_ascii=False,
-        ),
-    )
-
-    # 3. Запускаем параллельную обработку.
-
-    with ThreadPoolExecutor(
-        max_workers=workers,
-        thread_name_prefix="llm-worker",
-    ) as executor:
-
-        futures = {
-            executor.submit(
-                evaluate_row_parallel,
-                row,
-                position,
-            ): position
-
-            for position, (_, row) in enumerate(
-                df.iterrows()
-            )
-        }
-
-        completed = 0
-
-        for future in as_completed(futures):
-
-            position = futures[future]
-
-            try:
-                results[position] = future.result()
-
-            except Exception as exc:
-                logger.exception(
-                    "Необработанная ошибка строки %s",
+            futures = {
+                executor.submit(
+                    evaluate_row_parallel,
+                    row,
                     position,
+                    run_id,
+                    args.provider,
+                    args.model_name,
+                    args.temperature,
+                    args.top_p,
+                ): position
+
+                for position, (_, row) in enumerate(
+                    df.iterrows()
                 )
+            }
 
-                results[position] = {
-                    "row_index": position,
-                    "workflow_status": "failed",
-                    "error": str(exc),
-                }
+            completed = 0
 
-            completed += 1
+            for future in as_completed(futures):
 
-            if (
-                completed % LOG_EVERY == 0
-                or completed == total_rows
-            ):
-                logger.info(
-                    "Обработано %s/%s",
-                    completed,
-                    total_rows,
-                )
+                position = futures[future]
 
-            # 4. Периодически сохраняем результаты.
+                try:
+                    results[position] = future.result()
 
-            if (
-                completed % SAVE_EVERY == 0
-                or completed == total_rows
-            ):
-                completed_results = [
-                    item
-                    for item in results
-                    if item is not None
-                ]
+                except Exception as exc:
+                    logger.exception(
+                        "Необработанная ошибка строки %s",
+                        position,
+                    )
 
-                pd.DataFrame(
-                    completed_results
-                ).to_csv(
-                    results_path,
-                    index=False,
-                    encoding="utf-8-sig",
-                )
+                    results[position] = {
+                        "run_id": run_id,
+                        "record_id": (
+                            f"{run_id}:{position}:no-message-id"
+                        ),
+                        "row_index": position,
+                        "workflow_status": "failed",
+                        "error": str(exc),
+                    }
 
-                logger.info(
-                    "Промежуточно сохранено строк: %s",
-                    len(completed_results),
-                )
+                completed += 1
 
-    total_time_sec = (
-        time.perf_counter() - started_at
-    )
+                if (
+                    completed % LOG_EVERY == 0
+                    or completed == total_rows
+                ):
 
-    # 5. Итоговое сохранение.
+                    logger.info(
+                        "Запуск %s: обработано %s/%s",
+                        run_id,
+                        completed,
+                        total_rows,
+                    )
 
-    results_df = pd.DataFrame(results)
+                    completed_results = [
+                        item
+                        for item in results
+                        if item is not None
+                    ]
 
-    results_df.to_csv(
-        results_path,
-        index=False,
-        encoding="utf-8-sig",
-    )
+                    partial_df = pd.DataFrame(
+                        completed_results
+                    )
 
-    # 6. Рассчитываем метрики.
+                    partial_df.to_csv(
+                        output_path,
+                        index=False,
+                        encoding="utf-8-sig",
+                    )
 
-    metrics = calculate_metrics(
-        results_df=results_df,
-        workers=workers,
-        total_time_sec=total_time_sec,
-        prompt_metadata=prompt_metadata,
-    )
+                    # Сохраняем промежуточные метрики
+                    # и прогресс в реестр.
 
-    metrics_path.write_text(
-        json.dumps(
-            metrics,
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+                    partial_metrics = calculate_metrics(
+                        partial_df
+                    )
 
-    # 7. Итоговые логи.
+                    registry_entry.update({
+                        "completed_rows": (
+                            partial_metrics["completed_rows"]
+                        ),
+                        "failed_rows": (
+                            partial_metrics["failed_rows"]
+                        ),
+                        "accuracy": partial_metrics["accuracy"],
+                        "coverage": partial_metrics["coverage"],
+                    })
 
-    logger.info("Инференс завершён.")
-    logger.info(
-        "Accuracy: %s",
-        metrics["classification"]["accuracy"],
-    )
-    logger.info(
-        "Completed: %s",
-        metrics["dataset"]["completed_rows"],
-    )
-    logger.info(
-        "Failed: %s",
-        metrics["dataset"]["failed_rows"],
-    )
-    logger.info(
-        "LLM requests: %s",
-        metrics["llm"]["requests_total"],
-    )
-    logger.info(
-        "Total time: %.2f sec",
-        total_time_sec,
-    )
-    logger.info("Results: %s", results_path)
-    logger.info("Metrics: %s", metrics_path)
-    logger.info("Log: %s", log_path)
+                    save_registry_entry(registry_entry)
+
+        # 5. Сохраняем окончательные результаты.
+
+        results_df = pd.DataFrame(results)
+
+        results_df.to_csv(
+            output_path,
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+        # 6. Рассчитываем метрики.
+
+        metrics = calculate_metrics(results_df)
+
+        metrics.update({
+            "run_id": run_id,
+            "model_name": args.model_name,
+            "provider": args.provider,
+            "temperature": (
+                args.temperature
+                if args.temperature is not None
+                else 0.1
+            ),
+            "top_p": (
+                args.top_p
+                if args.top_p is not None
+                else 1.0
+            ),
+            "workers": workers,
+            "started_at": started_at,
+            "dataset_hash": dataset_hash,
+        })
+
+        # 7. Сохраняем метрики.
+
+        metrics_path.write_text(
+            json.dumps(
+                metrics,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+
+        # 8. Обновляем статус запуска.
+
+        finished_at = get_timestamp()
+        duration_seconds = round(
+            time.monotonic() - start_time,
+            2,
+        )
+
+        run_status = (
+            "completed"
+            if metrics["failed_rows"] == 0
+            else "completed_with_errors"
+        )
+
+        run_metadata.update({
+            "status": run_status,
+            "finished_at": finished_at,
+            "duration_seconds": duration_seconds,
+
+            "accuracy": metrics["accuracy"],
+            "coverage": metrics["coverage"],
+
+            "completed_rows": metrics["completed_rows"],
+            "failed_rows": metrics["failed_rows"],
+        })
+
+        save_run_metadata(
+            run_metadata,
+            metadata_path,
+        )
+
+        registry_entry.update(run_metadata)
+
+        save_registry_entry(registry_entry)
+
+        logger.info("=" * 60)
+        logger.info("Эксперимент завершён: %s", run_id)
+        logger.info("Статус: %s", run_status)
+        logger.info("Accuracy: %s", metrics["accuracy"])
+        logger.info("Coverage: %s", metrics["coverage"])
+        logger.info(
+            "Успешно обработано: %s",
+            metrics["completed_rows"],
+        )
+        logger.info(
+            "Ошибок: %s",
+            metrics["failed_rows"],
+        )
+        logger.info(
+            "Время выполнения: %s сек.",
+            duration_seconds,
+        )
+        logger.info("Результаты: %s", output_path)
+        logger.info("Метрики: %s", metrics_path)
+        logger.info("Метаданные: %s", metadata_path)
+        logger.info("Реестр: %s", REGISTRY_PATH)
+        logger.info("=" * 60)
+
+    except Exception as exc:
+
+        # 9. Фиксируем аварийное завершение запуска.
+
+        finished_at = get_timestamp()
+
+        run_metadata.update({
+            "status": "failed",
+            "finished_at": finished_at,
+            "duration_seconds": round(
+                time.monotonic() - start_time,
+                2,
+            ),
+            "error": str(exc),
+        })
+
+        save_run_metadata(
+            run_metadata,
+            metadata_path,
+        )
+
+        registry_entry.update(run_metadata)
+
+        save_registry_entry(registry_entry)
+
+        logger.exception(
+            "Эксперимент %s аварийно завершился.",
+            run_id,
+        )
+
+        raise
 
 
 if __name__ == "__main__":
     main()
+
+# "GigaChat-3.5-432B-A28B"
+
+# python evaluate.py \
+#     --model-name "DeepSeek-V4.1-Flash" \
+#     --provider auth \
+#     --workers 20 \
+#     --temperature 0.2 \
+#     --top-p 0.9

@@ -426,7 +426,7 @@ SPECIAL_CATEGORIES_WITH_DESCRIPTIONS = {
     "Счет-фактуры": (
         "Счета-фактуры. Обращения о формировании, получении, просмотре "
         "и доступности счетов-фактур, а также о проблемах и вопросах, "
-        "непосредственно связанных с этими документами."
+        "непосредственно связанных с документами счетов-фактур."
     ),
 }
 
@@ -474,6 +474,7 @@ SPECIAL_CATEGORIES = {
     "СБК и Сберказначейство",
     "Сервисы Коруса",
     "Счет-фактуры",
+    "Счёт-фактуры",
 }
 
 FILE_CATEGORY = "Файл"
@@ -493,13 +494,13 @@ def is_valid_category(
     label: str,
 ) -> bool:
 
+    if category_type == "other":
+        return label == OTHER_CATEGORY
+
     if category_type == "agent":
         return label in AGENT_CATEGORIES
 
     if category_type == "special":
         return label in SPECIAL_CATEGORIES
-
-    if category_type == "other":
-        return label == OTHER_CATEGORY
 
     return False
