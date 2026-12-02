@@ -52,6 +52,16 @@ logger = logging.getLogger(__name__)
 # LOGGING
 # --------------------------------------------------
 
+
+def get_timestamp() -> str:
+    """Возвращает локальное время с часовым поясом."""
+
+    return datetime.now().astimezone().isoformat(
+        timespec="seconds"
+    )
+
+
+
 def setup_logging(log_path: Path) -> None:
     """Настраивает вывод логов в консоль и файл."""
 
