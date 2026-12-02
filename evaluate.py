@@ -677,6 +677,7 @@ def create_comparison(
         message_id = row.get("message_id")
         golden = row.get("golden")
         prediction = row.get("prediction")
+        reason = row.get("final_reason")
 
         # Пропускаем записи без необходимых данных.
         if pd.isna(message_id) or pd.isna(golden) or pd.isna(prediction):
@@ -693,6 +694,11 @@ def create_comparison(
             "message_id": message_id,
             "golden": golden,
             "prediction": prediction,
+            "reason": (
+                str(reason).strip()
+                if pd.notna(reason) and str(reason).strip()
+                else None
+            ),
         }
 
         if golden == prediction:
@@ -714,7 +720,6 @@ def create_comparison(
         "matches": matches,
         "mismatches": mismatches,
     }
-
 
 
 # --------------------------------------------------
