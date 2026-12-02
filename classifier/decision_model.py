@@ -13,6 +13,13 @@ from classifier.schemas import (
     CategoryResult,
 )
 
+from classifier.categories import (
+    AGENT_CATEGORIES,
+    SPECIAL_CATEGORIES,
+    OTHER_CATEGORY,
+    AGENT_CATEGORIES_WITH_DESCRIPTIONS,
+    SPECIAL_CATEGORIES_WITH_DESCRIPTIONS,
+)
 
 agent_categories_with_descriptions = json.dumps(
     AGENT_CATEGORIES_WITH_DESCRIPTIONS,
