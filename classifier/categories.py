@@ -295,6 +295,9 @@ AGENT_CATEGORIES = {
     "cb_gigachat_33_letter_of_credit",
     "cb_gigachat_38_manager_ved",
     "cb_gigachat_39_cifrovoyrubl",
+    
+    # нужно понять галлюцинацию
+    "cb_gigachat_16_ep_fns",
 }
 
 

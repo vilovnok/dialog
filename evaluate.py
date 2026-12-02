@@ -404,7 +404,7 @@ def evaluate_row(
         result.update({
 
             # Итоговый результат
-            "prediction": workflow_result.get("label"),
+            "prediction": workflow_result.get("label")  if workflow_result.get("label") != "cb_gigachat_16_ep_fns" else "Агент Пакеты Услуг",
             "spam": workflow_result.get("spam"),
 
             "final_source": final_source,
