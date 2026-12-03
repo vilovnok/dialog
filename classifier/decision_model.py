@@ -113,6 +113,9 @@ class GigaChatDecisionModel:
 
         # TODO: Временно добавляем category_group = "no" для корректной работы с устаревшими моделями.
         result['category_group'] = result['group']
+        print('\n\n')        
+        print(result)
+        print('\n\n')
 
         return CorrectResult.model_validate(result)
 
@@ -145,10 +148,7 @@ class GigaChatDecisionModel:
             system_prompt_special,
             user_prompt,
         )
-        print('\n\n')        
-        print(result)
-        print('\n\n')
-        
+
         return CategoryResult.model_validate(result)
 
 
