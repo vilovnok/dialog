@@ -7,7 +7,7 @@ trash/*
 data/evaluation_results_correct.csv                
 data/ground_truth_dataset.csv                
 data/task_bank.csv
-data/evaluation_results.csv                  
+data/eval_results.csv                  
 data/tagme_balanced_small_dataset.csv
 data/голдены.xlsx
 data/new_ground_truth_dataset.csv
