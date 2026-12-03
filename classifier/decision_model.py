@@ -145,7 +145,10 @@ class GigaChatDecisionModel:
             system_prompt_special,
             user_prompt,
         )
-
+        print('\n\n')        
+        print(result)
+        print('\n\n')
+        
         return CategoryResult.model_validate(result)
 
 
