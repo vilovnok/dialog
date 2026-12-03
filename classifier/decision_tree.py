@@ -204,10 +204,10 @@ class DecisionTree:
 
             if correct_result.decision == "correct":
 
-                if correct_result.category_group != "no_info":
+                if correct_result.category_group != "no":
                     raise ValueError(
                         "Для decision='correct' "
-                        "group должен быть 'no_info'. "
+                        "group должен быть 'no'. "
                         f"Получено: {correct_result.category_group}"
                     )
 
@@ -225,7 +225,7 @@ class DecisionTree:
                 if correct_result.category_group not in (
                     "agent",
                     "special",
-                    "no_info",
+                    "no",
                 ):
                     raise ValueError(
                         "Для decision='no_correct' необходимо указать "
@@ -261,7 +261,7 @@ class DecisionTree:
                     expected_type="special",
                 )
 
-            elif correct_result.category_group == "no_info":
+            elif correct_result.category_group == "no":
 
                 result.label = OTHER_CATEGORY
 
