@@ -116,8 +116,8 @@ class DecisionResult(BaseModel):
     category_group: Literal[
         "agent",
         "special",
-        "no",
-    ] = "no"
+        "no_info",
+    ] = "no_info"
 
     reason: str
 
@@ -150,7 +150,7 @@ class CorrectResult(BaseModel):
     category_group: Literal[
         "agent",
         "special",
-        "no",
+        "no_info",
     ]
 
     reason: str
