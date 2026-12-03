@@ -42,8 +42,8 @@ REGISTRY_PATH = RUNS_DIR / "runs_registry.csv"
 
 LOG_EVERY = 10
 
-MAX_RETRIES = 3
-RETRY_DELAYS = (2, 4)
+MAX_RETRIES = 5
+RETRY_DELAYS = (2, 4, 8, 16)
 
 worker_local = threading.local()
 registry_lock = threading.Lock()
@@ -553,7 +553,11 @@ def evaluate_row_parallel(
             }
 
         if attempt < MAX_RETRIES:
-            delay = RETRY_DELAYS[attempt - 1]
+            delay = (
+                RETRY_DELAYS[attempt - 1]
+                if attempt - 1 < len(RETRY_DELAYS)
+                else RETRY_DELAYS[-1]
+            )
 
             logger.warning(
                 "Строка %s завершилась ошибкой "
