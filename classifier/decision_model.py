@@ -217,48 +217,74 @@ class GigaChatDecisionModel:
             indent=2,
         )
 
+    # TODO: сравниваем
+    # @staticmethod
+    # def _serialize_correct_context(
+    #     context: DialogContext,
+    # ) -> str:
 
+    #     def serialize_message(
+    #         message,
+    #         is_target: bool = False,
+    #     ) -> dict:
+
+    #         result = {
+    #             "message_id": message.message_id,
+    #             "text": message.text,
+    #             "source": message.source,
+    #         }
+
+    #         if is_target:
+    #             result["is_target"] = True
+
+    #         return result
+
+    #     payload = {
+    #         "history_before_target": [
+    #             serialize_message(message)
+    #             for message in context.history_before_target
+    #         ],
+    #         "target_message": serialize_message(
+    #             context.target_message,
+    #             is_target=True,
+    #         ),
+    #         "history_after_target": [
+    #             serialize_message(message)
+    #             for message in context.history_after_target
+    #         ],
+    #     }
+
+    #     return json.dumps(
+    #         payload,
+    #         ensure_ascii=False,
+    #         indent=2,
+    #     )
     @staticmethod
     def _serialize_correct_context(
         context: DialogContext,
     ) -> str:
+        messages = [
+            *context.history_before_target,
+            context.target_message,
+            *context.history_after_target,
+        ]
 
-        def serialize_message(
-            message,
-            is_target: bool = False,
-        ) -> dict:
+        lines = ["Диалог:", ""]
 
-            result = {
-                "message_id": message.message_id,
-                "text": message.text,
-                "source": message.source,
-            }
+        for message in messages:
+            lines.extend([
+                f"message_id: {message.message_id}",
+                f"source: {message.source}",
+                f"text: {message.text}",
+            ])
 
-            if is_target:
-                result["is_target"] = True
+            if message is context.target_message:
+                lines.append("is_target: True")
 
-            return result
+            lines.append("")
 
-        payload = {
-            "history_before_target": [
-                serialize_message(message)
-                for message in context.history_before_target
-            ],
-            "target_message": serialize_message(
-                context.target_message,
-                is_target=True,
-            ),
-            "history_after_target": [
-                serialize_message(message)
-                for message in context.history_after_target
-            ],
-        }
+        return "\n".join(lines).rstrip()
 
-        return json.dumps(
-            payload,
-            ensure_ascii=False,
-            indent=2,
-        )
 
     @staticmethod
     def _serialize_category_context(context: DialogContext) -> str:
