@@ -112,8 +112,8 @@ class GigaChatDecisionModel:
         )
 
         # TODO: Временно добавляем category_group = "no" для корректной работы с устаревшими моделями.
-        # result['category_group'] = "no"
-        result['category_group'] = result['group']
+        result['category_group'] = "no"
+        # result['category_group'] = result['group']
 
         return CorrectResult.model_validate(result)
 
