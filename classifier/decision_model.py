@@ -15,7 +15,7 @@ from classifier.prompts.classify_agent import (
     system_prompt_1 as system_prompt_agent
 )
 from classifier.prompts.check_correct import (
-    system_prompt_2 as system_prompt_correct,
+    system_prompt_3 as system_prompt_correct,
 )
 from classifier.prompts.classify_special import (
     system_prompt as system_prompt_special
