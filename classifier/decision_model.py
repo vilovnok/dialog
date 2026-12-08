@@ -112,6 +112,7 @@ class GigaChatDecisionModel:
         )
 
         # TODO: Временно добавляем category_group = "no" для корректной работы с устаревшими моделями.
+        # result['category_group'] = "no"
         if result['group'] == "unknown":
             result['category_group'] = "no"
         else:
